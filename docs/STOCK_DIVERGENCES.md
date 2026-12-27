@@ -2136,6 +2136,9 @@ Existing entries keep their original numbers.
   DisplayPort hardware.
 - **nvdriver:** does not send it at probe unless `dp_manual_at_init=1` (default 0). The DSC path still sends it
   when a mode actually needs manual watermarks. Virtual fallback connectors are not probed as sinks.
+  The firmware takeover (`fw_takeover=1`, default, before CA7D) also sends it: after a VBIOS/GOP-lit boot
+  GSP-RM refuses every `DP_CTRL` on the firmware's link in automatic mode (status 0xffff,
+  `err=0x80000000`), observed on GA104 (C67D) with GSP-RM 580.196.07, power-down included.
 - **Why:** the control latches manual DP for the whole GPU and disables RM's automatic UHBR/watermark path.
   Shipping it on by default would change every SST mode, not only the 4K120 failure under investigation.
 - **Stock's likely reason:** DPLib owns link training from the moment the link object exists.
@@ -2143,8 +2146,9 @@ Existing entries keep their original numbers.
   no `DP_SET_MANUAL_DISPLAYPORT` at probe. Set `dp_manual_at_init=1` to send it at probe as stock does. It is still
   skipped, with the warning `skip SET_MANUAL_DISPLAYPORT at probe`, while any head is active or has detach or
   disable cleanup pending, so load the module with that setting rather than changing it on a running desktop.
-- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_connectors`, `dp_manual_at_init`).
-- **Status:** open.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_connectors`, `dp_manual_at_init`,
+  `kms_release_firmware_heads`).
+- **Status:** open; narrowed for firmware-lit DP links.
 
 ### SD-20: DP_NOTIFY_LT does not bracket training
 - **Stock:** 620 `EvoMainLink::train` (`dp_evoadapter.cpp` ~1446 and ~1676) sends

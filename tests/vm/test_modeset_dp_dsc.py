@@ -2221,6 +2221,8 @@ DETACH_WINDOW_STUB = "static void kms_hw_detach_window(struct nv_rs_kms_device *
 def detach_head_core(source, detach_window=DETACH_WINDOW_STUB):
     return "\n".join((
         "#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U\n#define NVDISP_SOR_NONE 0xffffffffU",
+        extract_block(source, "#define NVDISP_CORE_SET_INTERLOCK_FLAGS ", "\n"),
+        extract_block(source, "#define NVDISP_CORE_SET_WINDOW_INTERLOCK_FLAGS ", "\n"),
         detach_window,
         # The real wait for the notifier is tested in tests/offline/test_modeset_crc_capture.py.
         "#define jiffies 0UL",
@@ -2229,10 +2231,13 @@ def detach_head_core(source, detach_window=DETACH_WINDOW_STUB):
         "static u32 latch_waits;",
         "static bool kms_core_update_sync(struct nv_rs_kms_device *dev, unsigned long limit) {",
         "    assert(limit != 0UL); dev->core_put += 56U; latch_waits++; return mock_latch_ok; }",
+        extract_function(source, "static inline void nvdisp_push_clear_interlocks("),
         extract_function(source, "static void ca_independent_core_update("),
         extract_function(source, "static bool ca_firmware_head("),
         extract_function(source, "static inline bool nvdisp_core_is_c9_plus("),
         extract_function(source, "static inline u32 nvdisp_head_base("),
+        extract_function(source, "static bool kms_core_update_notified("),
+        extract_function(source, "static int kms_core_update_latched("),
         extract_function(source, "static int kms_hw_detach_head_core("),
     ))
 
@@ -4544,6 +4549,7 @@ static bool ca_multi, ca_rgb8;
 {drain_fn}
 {rollback_fn}
 {quiesce_enable_fn}
+static int kms_release_firmware_heads(struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
 {extract_function(source, "static bool ca_dp_route_matches(")}
 {extract_function(source, "static u32 ca_possible_heads(")}
 {extract_function(source, "static int ca_check_route(")}
@@ -6341,6 +6347,7 @@ static u32 kms_rm_alloc_sized(u32 c, u32 p, u32 n, u32 cl, void *pr, u32 sz) {{
 static void kms_register_hotplug_event(u32 c) {{ (void)c; }}
 static u32 kms_get_boot_displays(u32 c) {{ (void)c; return 0U; }}
 static void ca_capture_boot_route(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; }}
+static void kms_capture_firmware_heads(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; }}
 static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *d) {{ (void)d; return false; }}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *b, u32 *p, u32 n) {{
     (void)c; (void)b; (void)p; (void)n;
@@ -6948,6 +6955,7 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; }}
 static int kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return 0; }}
 static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy) {{ (void)d; (void)h; (void)dpy; return 0; }}
+static int kms_release_firmware_heads(struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
 
 #define BIT(n) (1U << (n))
 #define msleep(ms) ((void)(ms))
@@ -6965,6 +6973,7 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static bool ca_use_rgb8(")}
 {extract_function(source, "static int ca_secondary_tile(")}
 {extract_block(source, "struct ca_boot_state {", "};")}
+{extract_function(source, "static inline void nvdisp_push_clear_interlocks(")}
 {extract_function(source, "static void ca_independent_core_update(")}
 {extract_function(source, "static void ca_restore_boot(")}
 {extract_function(source, "static bool kms_rearm_head_vblank_irq(")}
