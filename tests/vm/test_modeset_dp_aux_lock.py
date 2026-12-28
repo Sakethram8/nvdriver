@@ -65,6 +65,7 @@ struct nv_rs_kms_mode_timings;
 struct nv_rs_dp_dsc_plan;
 struct nv_rs_kms_device {
     u32 gpu_id, h_client, dp_dpy_mask, fw_wake_pending_dpys;
+    unsigned long fw_caps_stale_dpys;
     bool rm_disp_ready, has_physical_connectors;
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
@@ -110,6 +111,8 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *d, u32 dpy,
     (void)d; assert(connected && gen == dpy + 1U); in_sequence(dpy);
 }
 #define READ_ONCE(x) (x)
+#define assign_bit(nr, addr, v) \
+    (*(addr) = (v) ? (*(addr) | (1UL << (nr))) : (*(addr) & ~(1UL << (nr))))
 /* A wake the firmware takeover left pending runs inside the refresh's sequence. */
 static u32 wakes;
 static int kms_dp_sink_wake(struct nv_rs_kms_device *d, u32 dpy) {

@@ -93,6 +93,7 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
     u32 fw_wake_pending_dpys;
+    unsigned long fw_caps_stale_dpys;
     struct mutex conn_probe_lock, commit_lock, dp_aux_lock[32];
     struct nv_rs_modeset_dma_buf core_pb;
     u32 core_put;
@@ -2108,6 +2109,7 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
     u32 fw_heads, fw_dpys, fw_released_dpys, fw_query_failed_heads, fw_wake_pending_dpys;
+    u32 fw_sink_gone_dpys;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
@@ -2398,9 +2400,13 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             "#ifndef READ_ONCE\n#define READ_ONCE(x) (x)\n#endif\n"
-            "#ifndef usleep_range\n#define usleep_range(a, b) ((void)(a), (void)(b))\n#endif",
+            "#ifndef usleep_range\n#define usleep_range(a, b) ((void)(a), (void)(b))\n#endif\n"
+            "#ifndef __ffs\n#define __ffs(x) ((unsigned long)__builtin_ctzl(x))\n#endif\n"
+            "#ifndef assign_bit\n#define assign_bit(nr, addr, v) \\\n"
+            "    (*(addr) = (v) ? (*(addr) | (1UL << (nr))) : (*(addr) & ~(1UL << (nr))))\n#endif",
             extract_function(source, "static int kms_dp_sink_wake("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
+            extract_function(source, "static bool kms_dp_sor_attached("),
             extract_function(source, "static bool kms_train_dp_link_locked("),
             extract_function(source, "static bool kms_train_dp_link_gsp("),
             extract_function(source, "static void kms_hw_push_dsc_core("),
@@ -2905,6 +2911,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
     u32 fw_heads, fw_dpys, fw_released_dpys, fw_query_failed_heads, fw_wake_pending_dpys;
+    u32 fw_sink_gone_dpys;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_retained_session *session_retention;
     int hotplug_irq_slot, hotplug_work;
@@ -3183,6 +3190,7 @@ int main(void) {{
             source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"
         )
         query_fn = extract_function(source, "static int kms_query_connectors(")
+        busy_fn = extract_function(source, "static bool kms_head_busy(")
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -3234,11 +3242,12 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
     u32 dp_dpy_mask;
+    u32 dp_link_dpy_mask, fw_dpys, fw_sink_gone_dpys;
     u64 dsc_teardown_gen;
     u32 dp_sink_gen[32];
     pthread_mutex_t conn_probe_lock;
     pthread_mutex_t commit_lock;
-    struct {{
+    struct nv_rs_kms_head_state {{
         bool hw_active;
         bool hw_detach_pending;
         bool hw_disable_cleanup_pending;
@@ -3358,6 +3367,14 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     return 0U;
 }}
 
+#ifndef READ_ONCE
+#define READ_ONCE(x) (x)
+#endif
+#ifndef NVDISP_SOR_PROTO_DP_A
+#define NVDISP_SOR_PROTO_DP_A 0x8U
+#define NVDISP_SOR_PROTO_DP_B 0x9U
+#endif
+{busy_fn}
 {query_fn}
 
 static void *probe_thread_fn(void *arg) {{
@@ -3641,6 +3658,7 @@ struct nv_rs_kms_device {{
     u32 dsc_disconnected_mask;
     u32 fw_heads, fw_dpys, fw_released_dpys, fw_query_failed_heads, fw_wake_pending_dpys;
     u32 dp_dpy_mask;
+    u32 dp_link_dpy_mask, fw_sink_gone_dpys;
     u64 dsc_teardown_gen;
     mutex_t conn_probe_lock;
     struct nv_rs_kms_retained_session *session_retention;
@@ -4086,7 +4104,7 @@ int main(void) {{
 
         /* Direct delivery into an already-live device (e.g. retirement completing while live)! */
         mutex_lock(&nv_rs_kms_lock);
-        kms_dp_retain_masks_locked(0x30U, 0x0800U, 0x0800U, 0x0800U, 0U, 0U);
+        kms_dp_retain_masks_locked(0x30U, 0x0800U, 0x0800U, 0x0800U, 0U, 0U, 0U);
         mutex_unlock(&nv_rs_kms_lock);
         assert(live30->dsc_teardown_sink_mask == 0x0800U);
         assert(live30->heads[0].hw_pending_cleanup_dpy_mask == 0x0800U);
@@ -4557,7 +4575,7 @@ static bool ca_multi, ca_rgb8;
 {drain_fn}
 {rollback_fn}
 {quiesce_enable_fn}
-static int kms_release_firmware_heads(struct nv_rs_kms_device *d, uint32_t dpy) {{ (void)d; (void)dpy; return 0; }}
+static int kms_release_firmware_heads(struct nv_rs_kms_device *d, uint32_t head, uint32_t dpy) {{ (void)d; (void)head; (void)dpy; return 0; }}
 {extract_function(source, "static bool ca_dp_route_matches(")}
 {extract_function(source, "static u32 ca_possible_heads(")}
 {extract_function(source, "static int ca_check_route(")}
@@ -5100,7 +5118,10 @@ int main(void) {{
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             "#ifndef READ_ONCE\n#define READ_ONCE(x) (x)\n#endif\n"
-            "#ifndef usleep_range\n#define usleep_range(a, b) ((void)(a), (void)(b))\n#endif",
+            "#ifndef usleep_range\n#define usleep_range(a, b) ((void)(a), (void)(b))\n#endif\n"
+            "#ifndef __ffs\n#define __ffs(x) ((unsigned long)__builtin_ctzl(x))\n#endif\n"
+            "#ifndef assign_bit\n#define assign_bit(nr, addr, v) \\\n"
+            "    (*(addr) = (v) ? (*(addr) | (1UL << (nr))) : (*(addr) & ~(1UL << (nr))))\n#endif",
             extract_function(source, "static int kms_dp_sink_wake("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
             extract_function(source, "static bool kms_dp2x_uhbr_has_rate("),
@@ -5109,6 +5130,7 @@ int main(void) {{
             extract_function(source, "static u64 kms_dp14_uncomp_cap_mbps("),
             extract_function(source, "static u64 kms_dp14_uncomp_cap_bps_margin("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
+            extract_function(source, "static bool kms_dp_manual_rules("),
             extract_function(source, "static int kms_validate_mode_locked("),
         ]
         funcs_code = "\n\n".join(funcs)
@@ -5160,6 +5182,8 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
     u32 fw_wake_pending_dpys;
+    u32 fw_heads, fw_dpys, fw_query_failed_heads, dp_link_dpy_mask;
+    unsigned long fw_caps_stale_dpys;
     struct mutex conn_probe_lock, dp_aux_lock[32];
 }};
 
@@ -6968,7 +6992,7 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; }}
 static int kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return 0; }}
 static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy) {{ (void)d; (void)h; (void)dpy; return 0; }}
-static int kms_release_firmware_heads(struct nv_rs_kms_device *d, uint32_t dpy) {{ (void)d; (void)dpy; return 0; }}
+static int kms_release_firmware_heads(struct nv_rs_kms_device *d, uint32_t head, uint32_t dpy) {{ (void)d; (void)head; (void)dpy; return 0; }}
 
 #define BIT(n) (1U << (n))
 #define msleep(ms) ((void)(ms))

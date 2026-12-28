@@ -4,9 +4,10 @@ After a firmware-lit boot (VBIOS/GOP), kms_release_firmware_heads() detaches onl
 SORs and windows the firmware heads own. These helpers pick them from the Core
 channel's SOR_SET_CONTROL owner mask and WINDOW_SET_CONTROL owner. A head whose
 capture query failed is asked again, then identified by its SOR. The firmware's DP links
-are handed over once the GPU's UHBR support is known and manual DP mode is on; until
-then they stay pending, like a sink whose wake was not confirmed, also across a device
-close and reopen.
+are handed over once the GPU's UHBR support is known, manual DP mode is on and no other
+DP head runs under automatic DP; until then they stay pending, like a sink whose wake was
+not confirmed, also across a device close and reopen. The release counts only once the
+Core's armed state shows it, and a sink unplugged meanwhile gets no D3.
 """
 from pathlib import Path
 import subprocess
@@ -60,7 +61,7 @@ class FirmwareTakeoverTests(unittest.TestCase):
         """The release runs before the head quiesce, and the CA7D handover keeps its own path."""
         text = SOURCE.read_text()
         commit = text[text.index('static int kms_hw_commit_head('):]
-        release = commit.index('kms_release_firmware_heads(dev, commit->dpy_id)')
+        release = commit.index('kms_release_firmware_heads(dev, head, commit->dpy_id)')
         quiesce = commit.index('kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id)')
         self.assertLess(release, quiesce)
         capture = helper(text, 'void kms_capture_firmware_heads')
@@ -72,12 +73,29 @@ class FirmwareTakeoverTests(unittest.TestCase):
         # CA7D leaves an unreadable 0x600 alone; only the takeover needs a confirmed wake.
         train = helper(text, 'bool kms_train_dp_link_locked')
         self.assertIn('kms_dp_sink_wake(dev, dpy_id) == -EIO', train)
+        # DSC and SST both skip flush mode on a SOR no head owns (stock enableFlush()).
+        dsc = train[train.index('NV0073_DP_CMD_ENABLE_FEC_TRUE;'):]
+        self.assertLess(dsc.index('attached = kms_dp_sor_attached(dev, dpy_id, sor, head);'),
+                        dsc.index('attached && !kms_set_sor_flush_mode_gsp(dev, sor, head, true)'))
+        self.assertIn('if (attached)\n\t\t\tflush_ok = kms_set_sor_flush_mode_gsp(dev, sor, head, false);',
+                      dsc)
+        self.assertEqual(train.count('kms_dp_sor_attached(dev, dpy_id, sor, head)'), 2)
+        # Validation uses the rules the handover switches to.
+        validate = helper(text, 'int kms_validate_mode_locked')
+        self.assertIn('manual = kms_dp_manual_rules(dev);', validate)
+        self.assertNotIn('dev->dp_manual_enabled', validate)
+        # A probe that finds a pending link's sink unplugged records it.
+        probe = helper(text, 'int kms_query_connectors')
+        self.assertIn('dev->fw_sink_gone_dpys |= disconnected & READ_ONCE(dev->fw_dpys);', probe)
+        self.assertIn('dev->dp_link_dpy_mask = dp_link_mask;', probe)
 
     def test_release_handover_and_wakes(self):
         text = SOURCE.read_text()
-        limit = next(line for line in text.splitlines()
-                     if line.startswith('#define KMS_FW_UHBR_UNKNOWN_COMMITS '))
-        functions = limit + '\n' + '\n'.join(helper(text, sig) for sig in (
+        defines = '\n'.join(line for line in text.splitlines()
+                             if line.startswith(('#define KMS_FW_UHBR_UNKNOWN_COMMITS ',
+                                                 '#define NVDISP_CORE_ARMED ')))
+        functions = defines + '\n' + '\n'.join(helper(text, sig) for sig in (
+            'bool kms_head_busy',
             'u32 kms_fw_owned_sors',
             'u32 kms_fw_owned_windows',
             'int kms_dpy_sor',
@@ -87,11 +105,18 @@ class FirmwareTakeoverTests(unittest.TestCase):
             'int kms_dp_gpu_uhbr',
             'int kms_dp_sink_wake',
             'int kms_wake_firmware_sinks',
+            'u32 kms_dp_busy_heads',
             'int kms_hand_over_firmware_links',
+            'bool kms_fw_release_armed',
             'int kms_release_firmware_heads',
             'void kms_dp_refresh_sink_caps_gsp',
+            'bool kms_dp_manual_rules',
         ))
         build_and_run(HANDOVER_FIXTURE, functions, 'fw_takeover_handover')
+
+    def test_flush_skips_a_released_sor(self):
+        text = SOURCE.read_text()
+        build_and_run(FLUSH_FIXTURE, helper(text, 'bool kms_dp_sor_attached'), 'fw_takeover_flush')
 
     def test_pending_work_survives_close_and_reopen(self):
         text = SOURCE.read_text()
@@ -176,18 +201,43 @@ typedef uint32_t u32;
 #define pr_info(...) ((void)0)
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited(...) ((void)0)
-#define usleep_range(a, b) ((void)0)
 #define READ_ONCE(x) (x)
+/* Time: each sleep is one jiffy, a jiffy a millisecond. */
+static unsigned long jiffies;
+#define usleep_range(a, b) ((void)jiffies++)
+#define msecs_to_jiffies(ms) ((unsigned long)(ms))
+#define time_after(a, b) ((long)((b) - (a)) < 0)
+#define __ffs(x) ((unsigned long)__builtin_ctzl(x))
+static bool test_and_clear_bit(unsigned long nr, unsigned long *addr)
+{
+    bool was = (*addr >> nr) & 1;
+
+    *addr &= ~(1UL << nr);
+    return was;
+}
+static void assign_bit(unsigned long nr, unsigned long *addr, bool v)
+{
+    if (v)
+        *addr |= 1UL << nr;
+    else
+        *addr &= ~(1UL << nr);
+}
 struct mutex { int held; };
 struct nv_rs_modeset_dma_buf { void *cpu_va; };
+struct nv_rs_kms_head_state {
+    bool hw_active, hw_detach_pending, hw_disable_cleanup_pending;
+    u32 hw_dpy_id;
+};
 struct nv_rs_kms_device {
     void __iomem *disp_bar0;
     struct { u32 max_sors, max_windows; } caps;
     bool hw_channels_ready, dp_uhbr_capable, dp_uhbr_known, dp_manual_enabled;
     struct nv_rs_modeset_dma_buf core_pb;
-    u32 core_put, dp_dpy_mask;
+    u32 core_put, dp_dpy_mask, dp_link_dpy_mask, num_heads;
     u32 fw_heads, fw_dpys, fw_released_dpys, fw_query_failed_heads, fw_wake_pending_dpys;
-    u32 fw_uhbr_unknown_commits, dsc_disconnected_mask;
+    u32 fw_uhbr_unknown_commits, dsc_disconnected_mask, fw_sink_gone_dpys;
+    unsigned long fw_caps_stale_dpys;
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct mutex dp_aux_lock[32];
 };
 static struct mutex nv_rs_kms_lock;
@@ -198,9 +248,12 @@ static struct mutex *kms_dp_aux_mutex(struct nv_rs_kms_device *dev, u32 dpy)
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = 1; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = 0; }
 
-/* Core channel: what the release pushes. */
-static u32 pushes;
+/* Core channel: the methods the release pushes go to the assembly state; a latched
+ * update copies them to the armed state (+0x8000) unless `armed_stuck`. */
+static u32 r[0x10000 / 4];
+static u32 pushes, pushed_method[64], pushed_data[64];
 static int latch_rc;
+static bool armed_stuck;
 static bool nvdisp_pb_make_room(void __iomem *ch, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n)
 {
     (void)ch; (void)pb; (void)put; (void)n;
@@ -208,7 +261,10 @@ static bool nvdisp_pb_make_room(void __iomem *ch, struct nv_rs_modeset_dma_buf *
 }
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 method, u32 data)
 {
-    (void)pb; (void)put; (void)method; (void)data;
+    (void)pb; (void)put;
+    pushed_method[pushes % 64] = method;
+    pushed_data[pushes % 64] = data;
+    r[method / 4] = data;
     pushes++;
 }
 static u32 nvdisp_head_base(const struct nv_rs_kms_device *dev, u32 head)
@@ -218,7 +274,16 @@ static u32 nvdisp_head_base(const struct nv_rs_kms_device *dev, u32 head)
 }
 static bool kms_core_update_notified(const struct nv_rs_kms_device *dev) { (void)dev; return true; }
 static void nvdisp_push_clear_interlocks(struct nv_rs_kms_device *dev) { (void)dev; }
-static int kms_core_update_latched(struct nv_rs_kms_device *dev) { (void)dev; return latch_rc; }
+static u32 armed_from;
+static int kms_core_update_latched(struct nv_rs_kms_device *dev)
+{
+    (void)dev;
+    if (latch_rc)
+        return latch_rc;
+    for (; !armed_stuck && armed_from < pushes; armed_from++)
+        r[(0x8000 + pushed_method[armed_from % 64]) / 4] = pushed_data[armed_from % 64];
+    return 0;
+}
 
 /* RM: per head SYSTEM_GET_ACTIVE (-1 no answer, else the displayId), per display
  * OR_GET_INFO (-1 no answer, else the SOR index), per SOR DP_GET_CAPS (-1 no answer,
@@ -301,25 +366,38 @@ static u32 kms_dp_ctrl_gsp(struct nv_rs_kms_device *dev, u32 dpy, u32 cmd, u32 d
 {
     (void)out_data; (void)retry_ms;
     assert(kms_dp_aux_mutex(dev, dpy)->held && cmd == 0x83 && data == 0x600);
-    assert(dev->dp_manual_enabled && (sink[__builtin_ctz(dpy)].power & 7) == 2);
+    /* The firmware's sink is in D3 first; a sink that replaced it gets no D3. */
+    assert(dev->dp_manual_enabled &&
+           ((sink[__builtin_ctz(dpy)].power & 7) == 2 || (dev->fw_sink_gone_dpys & dpy)));
+    assert(!(dev->dsc_disconnected_mask & dpy));
     powerdowns |= dpy;
     *err = 0;
     return 0;
 }
-/* The caps read itself is not under test: count it and check the lock. */
+/* The caps read itself is not under test: count it, check the lock, and note whether the
+ * sink was awake. */
+static u32 asleep_reads, obs_begun;
 static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dpy, bool connected,
                                             u32 gen)
 {
-    (void)connected; (void)gen;
+    (void)gen;
     assert(kms_dp_aux_mutex(dev, dpy)->held);
     refreshes++;
+    if (connected && (sink[__builtin_ctz(dpy)].power & 7) == 2)
+        asleep_reads++;
+}
+static u32 kms_dp_sink_begin_obs(struct nv_rs_kms_device *dev, u32 dpy)
+{
+    (void)dev; (void)dpy;
+    obs_begun++;
+    return 7;
 }
 HELPERS
-static u32 r[0x2000 / 4];
 static struct nv_rs_kms_device dev;
 
 #define DP_A 0x100U    /* DP display the firmware lit, on SOR1 */
 #define DP_B 0x400U    /* another DP display */
+#define TMDS 0x800U    /* the TMDS display ID of a DP++ port: a DP connector, no DP link */
 #define HDMI 0x4000U   /* not a DP display */
 
 /* GA104 after the GOP: head 0 drives SOR1 and window 0, displaying DP_A; DP_B is on
@@ -338,6 +416,7 @@ static void boot(void)
         r[(0x1000 + i * 0x80) / 4] = 0xf;
     r[(0x300 + 1 * 0x20) / 4] = 0x901;
     r[0x1000 / 4] = 0x0;
+    memcpy(&r[0x8000 / 4], r, 0x8000);  /* armed = assembly */
     for (i = 0; i < 32; i++) {
         or_index[i] = -1;
         sink[i].power = 1;
@@ -353,11 +432,14 @@ static void boot(void)
     dev.caps.max_windows = 8;
     dev.hw_channels_ready = true;
     dev.core_pb.cpu_va = r;
-    dev.dp_dpy_mask = DP_A | DP_B;
+    dev.dp_dpy_mask = DP_A | DP_B | TMDS;
+    dev.dp_link_dpy_mask = DP_A | DP_B;
+    dev.num_heads = NV_RS_KMS_MAX_HEADS;
     dev.fw_heads = BIT(0);
     dev.fw_dpys = DP_A;
-    pushes = caps_queries = manual_calls = powerdowns = aux_calls = refreshes = 0;
-    refuse_manual = false;
+    pushes = armed_from = caps_queries = manual_calls = powerdowns = aux_calls = refreshes = 0;
+    asleep_reads = obs_begun = 0;
+    refuse_manual = armed_stuck = false;
     latch_rc = 0;
 }
 
@@ -385,6 +467,7 @@ int main(void)
     or_index[__builtin_ctz(DP_A)] = 1;
     or_index[__builtin_ctz(DP_B)] = 3;
     or_index[__builtin_ctz(HDMI)] = 3;  /* not a DP display: never asked */
+    or_index[__builtin_ctz(TMDS)] = 3;  /* a DP connector, but TMDS: left out too */
     kms_retry_firmware_head_queries(&dev, core, 4);
     assert(dev.fw_query_failed_heads == 0);
     assert(dev.fw_heads == (BIT(0) | BIT(1)));
@@ -401,64 +484,64 @@ int main(void)
     /* An HDMI commit first: the heads are released and DP_A is handed over all the same,
      * since every SOR answered without UHBR. */
     boot();
-    assert(kms_release_firmware_heads(&dev, HDMI) == 0);
+    assert(kms_release_firmware_heads(&dev, 0, HDMI) == 0);
     assert(dev.fw_heads == 0 && dev.fw_dpys == 0 && dev.fw_released_dpys == DP_A);
     assert(caps_queries == 2 && dev.dp_uhbr_known && !dev.dp_uhbr_capable);
     assert(dev.dp_manual_enabled && powerdowns == DP_A && sink[8].power == 1);
     assert(dev.fw_wake_pending_dpys == 0);
     /* Nothing is left: a later commit sends nothing. */
     pushed = pushes;
-    assert(kms_release_firmware_heads(&dev, DP_A) == 0 && pushes == pushed && caps_queries == 2);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == 0 && pushes == pushed && caps_queries == 2);
     no_lock_held();
 
     /* HDMI first while SOR2 does not answer: UHBR is unknown, so DP_A stays pending, its
      * commit fails, and manual mode is not sent. */
     boot();
     sor_caps[2] = -1;
-    assert(kms_release_firmware_heads(&dev, HDMI) == 0);
+    assert(kms_release_firmware_heads(&dev, 0, HDMI) == 0);
     assert(dev.fw_heads == 0 && dev.fw_released_dpys == DP_A && dev.fw_dpys == DP_A);
     assert(!dev.dp_uhbr_known && manual_calls == 0 && powerdowns == 0);
     pushed = pushes;
-    assert(kms_release_firmware_heads(&dev, DP_A) == -EIO);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == -EIO);
     assert(pushes == pushed && dev.fw_dpys == DP_A && powerdowns == 0);
     /* SOR2 answers with UHBR: the GPU keeps automatic DP and the firmware's link. */
     sor_caps[2] = 1;
-    assert(kms_release_firmware_heads(&dev, DP_A) == 0);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == 0);
     assert(dev.dp_uhbr_capable && dev.fw_dpys == 0 && manual_calls == 0 && powerdowns == 0);
 
     /* The same, but SOR2 answers without UHBR: the handover runs with no head left. */
     boot();
     sor_caps[2] = -1;
-    assert(kms_release_firmware_heads(&dev, HDMI) == 0 && dev.fw_dpys == DP_A);
+    assert(kms_release_firmware_heads(&dev, 0, HDMI) == 0 && dev.fw_dpys == DP_A);
     sor_caps[2] = 0;
-    assert(kms_release_firmware_heads(&dev, DP_A) == 0);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == 0);
     assert(dev.fw_dpys == 0 && powerdowns == DP_A && dev.dp_manual_enabled);
 
     /* A SOR no DP connector uses does not answer: it is not asked, and the handover runs. */
     boot();
     sor_caps[3] = -1;
-    assert(kms_release_firmware_heads(&dev, HDMI) == 0);
+    assert(kms_release_firmware_heads(&dev, 0, HDMI) == 0);
     assert(caps_queries == 2 && dev.dp_uhbr_known && dev.fw_dpys == 0 && powerdowns == DP_A);
 
     /* RM does not say which SOR DP_B is on: the state is unknown and DP_A waits. */
     boot();
     or_index[__builtin_ctz(DP_B)] = -1;
-    assert(kms_release_firmware_heads(&dev, DP_A) == -EIO);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == -EIO);
     assert(!dev.dp_uhbr_known && manual_calls == 0 && dev.fw_dpys == DP_A);
 
     /* SOR2 never answers: after three enabling commits the links keep automatic DP. */
     boot();
     sor_caps[2] = -1;
-    assert(kms_release_firmware_heads(&dev, HDMI) == 0 && dev.fw_dpys == DP_A);
-    assert(kms_release_firmware_heads(&dev, DP_A) == -EIO && dev.fw_dpys == DP_A);
-    assert(kms_release_firmware_heads(&dev, DP_A) == 0);
+    assert(kms_release_firmware_heads(&dev, 0, HDMI) == 0 && dev.fw_dpys == DP_A);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == -EIO && dev.fw_dpys == DP_A);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == 0);
     assert(dev.fw_dpys == 0 && dev.fw_uhbr_unknown_commits == 3);
     assert(manual_calls == 0 && powerdowns == 0 && !dev.dp_uhbr_capable && !dev.dp_manual_enabled);
 
     /* An UHBR-capable GPU known from mode validation: no query, no manual mode. */
     boot();
     dev.dp_uhbr_capable = true;
-    assert(kms_release_firmware_heads(&dev, DP_A) == 0);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == 0);
     assert(caps_queries == 0 && manual_calls == 0 && powerdowns == 0 && dev.fw_dpys == 0);
     assert(dev.fw_released_dpys == DP_A);
 
@@ -466,17 +549,17 @@ int main(void)
      * and asks again; once RM takes it, the handover runs. */
     boot();
     refuse_manual = true;
-    assert(kms_release_firmware_heads(&dev, DP_A) == -EIO);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == -EIO);
     assert(dev.fw_heads == 0 && dev.fw_dpys == DP_A && powerdowns == 0 && manual_calls == 1);
-    assert(kms_release_firmware_heads(&dev, HDMI) == 0 && manual_calls == 2);
+    assert(kms_release_firmware_heads(&dev, 0, HDMI) == 0 && manual_calls == 2);
     refuse_manual = false;
-    assert(kms_release_firmware_heads(&dev, DP_A) == 0);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == 0);
     assert(dev.fw_dpys == 0 && powerdowns == DP_A && manual_calls == 3);
 
     /* The Core update does not latch: the heads and links are kept for the next commit. */
     boot();
     latch_rc = -ETIMEDOUT;
-    assert(kms_release_firmware_heads(&dev, DP_A) == -ETIMEDOUT);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == -ETIMEDOUT);
     assert(dev.fw_heads == BIT(0) && dev.fw_dpys == DP_A && dev.fw_released_dpys == 0);
     assert(caps_queries == 0 && powerdowns == 0);
 
@@ -484,25 +567,25 @@ int main(void)
      * D0 followed by an unreadable 0x600 is still not a wake. */
     boot();
     sink[8].refuse_d0 = true;
-    assert(kms_release_firmware_heads(&dev, DP_A) == -EIO);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == -EIO);
     assert(dev.fw_dpys == 0 && dev.fw_wake_pending_dpys == DP_A && sink[8].power == 2);
     sink[8].refuse_d0 = false;
     sink[8].read_fail = true;
-    assert(kms_release_firmware_heads(&dev, DP_A) == -EIO);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == -EIO);
     assert(dev.fw_wake_pending_dpys == DP_A && sink[8].power == 2);
     /* Another display's commit is not held up meanwhile. */
-    assert(kms_release_firmware_heads(&dev, HDMI) == 0 && dev.fw_wake_pending_dpys == DP_A);
+    assert(kms_release_firmware_heads(&dev, 0, HDMI) == 0 && dev.fw_wake_pending_dpys == DP_A);
     sink[8].read_fail = false;
-    assert(kms_release_firmware_heads(&dev, DP_A) == 0);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == 0);
     assert(dev.fw_wake_pending_dpys == 0 && sink[8].power == 1);
 
     /* 0x600 cannot be read back after the power-down: the wake is not confirmed. */
     boot();
     sink[8].read_fail = true;
-    assert(kms_release_firmware_heads(&dev, DP_A) == -EIO);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == -EIO);
     assert(powerdowns == DP_A && dev.fw_wake_pending_dpys == DP_A && sink[8].power == 2);
     sink[8].read_fail = false;
-    assert(kms_release_firmware_heads(&dev, DP_A) == 0 && sink[8].power == 1);
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == 0 && sink[8].power == 1);
 
     /* An unplugged sink gets no AUX, and its commit still fails. When it comes back, the
      * connector refresh wakes it before the caps read; the next commit clears the bit. */
@@ -545,6 +628,166 @@ int main(void)
     sink[9].refuse_d0 = false;
     assert(kms_wake_firmware_sinks(&dev, 0x200) == 0 && dev.fw_wake_pending_dpys == 0);
     no_lock_held();
+
+    /* The firmware lit a DP++ port in TMDS mode: its head is released, but there is no DP
+     * link to hand over, and its SOR is not asked for DP_GET_CAPS. */
+    boot();
+    dev.fw_dpys = TMDS;
+    or_index[__builtin_ctz(TMDS)] = 3;
+    sor_caps[3] = -1;
+    assert(kms_release_firmware_heads(&dev, 0, TMDS) == 0);
+    assert(dev.fw_heads == 0 && dev.fw_released_dpys == TMDS && dev.fw_dpys == 0);
+    assert(manual_calls == 0 && powerdowns == 0 && aux_calls == 0 && caps_queries == 0);
+
+    /* The update is consumed but the armed state still shows the firmware's SOR: the
+     * release is not counted, and the heads and the link stay for the next commit. */
+    boot();
+    armed_stuck = true;
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == -ETIMEDOUT);
+    assert(dev.fw_heads == BIT(0) && dev.fw_released_dpys == 0 && dev.fw_dpys == DP_A);
+    assert(powerdowns == 0 && caps_queries == 0 && jiffies > 0);
+    armed_stuck = false;
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == 0);
+    assert(dev.fw_heads == 0 && powerdowns == DP_A);
+    /* An armed window the firmware's head still owns holds the release too. */
+    boot();
+    armed_stuck = true;
+    r[(0x8000 + 0x300 + 1 * 0x20) / 4] = 0x100;
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == -ETIMEDOUT && dev.fw_heads == BIT(0));
+
+    /* The handover was deferred and DP_B came up on head 1 in automatic DP. Manual mode
+     * is not latched under it: DP_A waits until head 1 is idle. An HDMI head and the
+     * commit's own head do not count. */
+    boot();
+    sor_caps[2] = -1;
+    assert(kms_release_firmware_heads(&dev, 0, HDMI) == 0 && dev.fw_dpys == DP_A);
+    sor_caps[2] = 0;
+    dev.heads[1].hw_active = true;
+    dev.heads[1].hw_dpy_id = DP_B;
+    dev.heads[2].hw_active = true;
+    dev.heads[2].hw_dpy_id = HDMI;
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == -EIO);
+    assert(manual_calls == 0 && powerdowns == 0 && dev.fw_dpys == DP_A);
+    dev.heads[1].hw_active = false;
+    dev.heads[1].hw_detach_pending = true;
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == -EIO && manual_calls == 0);
+    assert(kms_release_firmware_heads(&dev, 1, DP_A) == 0);
+    assert(manual_calls == 1 && powerdowns == DP_A && dev.fw_dpys == 0);
+    /* With manual mode already on, nothing is left to protect. */
+    boot();
+    dev.dp_manual_enabled = true;
+    dev.heads[1].hw_active = true;
+    dev.heads[1].hw_dpy_id = DP_B;
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == 0 && powerdowns == DP_A);
+
+    /* DP_A's sink is unplugged at the handover: no AUX and no DP_CTRL, the link waits and
+     * its commit fails; other commits go through. */
+    boot();
+    dev.dsc_disconnected_mask = DP_A;
+    dev.fw_sink_gone_dpys = DP_A;
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == -EIO);
+    assert(dev.fw_heads == 0 && dev.fw_dpys == DP_A && powerdowns == 0 && aux_calls == 0);
+    assert(kms_release_firmware_heads(&dev, 0, HDMI) == 0 && aux_calls == 0);
+    /* A monitor is plugged in there: the link is powered down without D3 or a wake. */
+    dev.dsc_disconnected_mask = 0;
+    assert(kms_release_firmware_heads(&dev, 0, DP_A) == 0);
+    assert(powerdowns == DP_A && aux_calls == 0 && sink[8].power == 1);
+    assert(dev.fw_dpys == 0 && dev.fw_sink_gone_dpys == 0 && dev.fw_wake_pending_dpys == 0);
+    assert(!nv_rs_kms_lock.held);
+
+    /* The plug-in wake fails, so the caps just read may be the sleeping sink's. The
+     * commit that wakes it reads them again; a later wake has nothing to re-read. */
+    boot();
+    dev.fw_heads = 0;
+    dev.fw_dpys = 0;
+    dev.fw_wake_pending_dpys = DP_A;
+    sink[8].power = 2;
+    sink[8].refuse_d0 = true;
+    kms_dp_refresh_sink_caps_gsp(&dev, DP_A, true, 3);
+    assert(refreshes == 1 && asleep_reads == 1 && dev.fw_caps_stale_dpys == BIT(8));
+    assert(kms_wake_firmware_sinks(&dev, DP_A) == -EIO && refreshes == 1);
+    sink[8].refuse_d0 = false;
+    assert(kms_wake_firmware_sinks(&dev, HDMI) == 0);
+    assert(dev.fw_wake_pending_dpys == 0 && refreshes == 2 && asleep_reads == 1 && obs_begun == 1);
+    assert(dev.fw_caps_stale_dpys == 0);
+    /* A probe whose wake succeeds reads awake caps: nothing stays to re-read. */
+    boot();
+    dev.fw_heads = 0;
+    dev.fw_dpys = 0;
+    dev.fw_wake_pending_dpys = DP_A;
+    dev.fw_caps_stale_dpys = BIT(8);
+    sink[8].power = 2;
+    kms_dp_refresh_sink_caps_gsp(&dev, DP_A, true, 3);
+    assert(asleep_reads == 0 && dev.fw_caps_stale_dpys == 0);
+    assert(kms_wake_firmware_sinks(&dev, DP_A) == 0 && refreshes == 1 && obs_begun == 0);
+    no_lock_held();
+
+    /* Validation uses manual rules while firmware DP links wait for the handover. */
+    boot();
+    assert(kms_dp_manual_rules(&dev));               /* head not released yet */
+    dev.fw_heads = 0;
+    assert(kms_dp_manual_rules(&dev));               /* DP_A still to hand over */
+    dev.dp_uhbr_capable = true;
+    assert(!kms_dp_manual_rules(&dev));              /* keeps automatic DP */
+    dev.dp_uhbr_capable = false;
+    dev.fw_dpys = TMDS;
+    assert(!kms_dp_manual_rules(&dev));              /* no DP link left */
+    dev.fw_query_failed_heads = BIT(2);
+    assert(kms_dp_manual_rules(&dev));               /* a head not known yet */
+    dev.fw_query_failed_heads = 0;
+    dev.fw_dpys = 0;
+    assert(!kms_dp_manual_rules(&dev));
+    dev.dp_manual_enabled = true;
+    assert(kms_dp_manual_rules(&dev));
+    return 0;
+}
+"""
+
+FLUSH_FIXTURE = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint32_t u32;
+#define __KERNEL__
+#define readl(p) (*(const volatile u32 *)(p))
+#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x300
+static bool ca_multi;
+struct nv_rs_kms_head_state { bool hw_active, hw_detach_pending; };
+struct nv_rs_kms_device {
+    void *disp_bar0;
+    u32 ca_boot_dpy, fw_released_dpys;
+    struct nv_rs_kms_head_state heads[4];
+};
+HELPERS
+static u32 r[0x1000 / 4];
+int main(void)
+{
+    struct nv_rs_kms_device dev = { .disp_bar0 = r };
+
+    /* A display the firmware takeover released, on SOR1 that no head owns now. */
+    dev.fw_released_dpys = 0x100;
+    r[(0x300 + 1 * 0x20) / 4] = 0x900;
+    assert(!kms_dp_sor_attached(&dev, 0x100, 1, 0));
+    /* Our modeset attached a head to it: flush as usual. */
+    r[(0x300 + 1 * 0x20) / 4] = 0x901;
+    assert(kms_dp_sor_attached(&dev, 0x100, 1, 0));
+    r[(0x300 + 1 * 0x20) / 4] = 0x900;
+    dev.heads[0].hw_active = true;
+    assert(kms_dp_sor_attached(&dev, 0x100, 1, 0));
+    dev.heads[0].hw_active = false;
+    dev.heads[0].hw_detach_pending = true;
+    assert(kms_dp_sor_attached(&dev, 0x100, 1, 0));
+    dev.heads[0].hw_detach_pending = false;
+    /* Other displays, and SORs past the Core's four, keep the flush. */
+    assert(kms_dp_sor_attached(&dev, 0x200, 1, 0));
+    assert(kms_dp_sor_attached(&dev, 0x100, 4, 0));
+    /* The CA7D boot display, as before. */
+    dev.fw_released_dpys = 0;
+    dev.ca_boot_dpy = 0x100;
+    assert(!kms_dp_sor_attached(&dev, 0x100, 1, 0));
+    assert(kms_dp_sor_attached(&dev, 0x200, 1, 0));
+    ca_multi = true;
+    assert(!kms_dp_sor_attached(&dev, 0x200, 1, 0));
     return 0;
 }
 """
@@ -570,6 +813,7 @@ struct nv_rs_kms_device {
     struct list_head link;
     u32 refcount, gpu_id, h_client;
     u32 fw_heads, fw_dpys, fw_released_dpys, fw_query_failed_heads, fw_wake_pending_dpys;
+    u32 fw_sink_gone_dpys;
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[1];
@@ -595,8 +839,10 @@ int main(void)
     a.fw_dpys = 0x100;
     a.fw_released_dpys = 0x100;
     a.fw_wake_pending_dpys = 0x200;
+    a.fw_sink_gone_dpys = 0x100;   /* its sink was unplugged meanwhile */
     kms_dp_retain_pending_cleanups(&a, 0);
-    assert(a.fw_dpys == 0 && a.fw_wake_pending_dpys == 0 && !nv_rs_kms_lock.held);
+    assert(a.fw_dpys == 0 && a.fw_wake_pending_dpys == 0 && a.fw_sink_gone_dpys == 0);
+    assert(!nv_rs_kms_lock.held);
 
     /* A device on another GPU takes none of it. */
     memset(&other, 0, sizeof(other));
@@ -613,6 +859,7 @@ int main(void)
     kms_dp_adopt_retained_cleanups_locked(&b);
     mutex_unlock(&nv_rs_kms_lock);
     assert(b.fw_dpys == 0x100 && b.fw_released_dpys == 0x100 && b.fw_wake_pending_dpys == 0x200);
+    assert(b.fw_sink_gone_dpys == 0x100);
     assert(b.dsc_teardown_gen == 0 && b.dsc_teardown_sink_mask == 0);
     assert(b.heads[0].hw_pending_cleanup_dpy_mask == 0);
     /* Taken once: a third device finds nothing. */
@@ -638,6 +885,24 @@ int main(void)
     mutex_unlock(&nv_rs_kms_lock);
     assert(b.fw_dpys == 0 && b.fw_wake_pending_dpys == 0x200);
 
+    /* The reopened device b took a released link, then a head query failed at its own
+     * capture and it closed before any enabling commit: the link is still retained. Of
+     * two links, only the released one is; the other's head is still the firmware's. */
+    memset(&b, 0, sizeof(b));
+    b.gpu_id = 0x30;
+    b.fw_query_failed_heads = 0x2;
+    b.fw_heads = 0x1;
+    b.fw_dpys = 0x100 | 0x400;
+    b.fw_released_dpys = 0x400;
+    kms_dp_retain_pending_cleanups(&b, 0);
+    assert(b.fw_dpys == 0x100);
+    memset(&c, 0, sizeof(c));
+    c.gpu_id = 0x30;
+    mutex_lock(&nv_rs_kms_lock);
+    kms_dp_adopt_retained_cleanups_locked(&c);
+    mutex_unlock(&nv_rs_kms_lock);
+    assert(c.fw_dpys == 0x400 && c.fw_released_dpys == 0x400 && c.fw_sink_gone_dpys == 0);
+
     /* A live device on the same GPU gets the work at once. */
     memset(&c, 0, sizeof(c));
     c.gpu_id = 0x30;
@@ -647,9 +912,12 @@ int main(void)
     memset(&a, 0, sizeof(a));
     a.gpu_id = 0x30;
     a.fw_dpys = 0x800;
+    a.fw_released_dpys = 0x800;
+    a.fw_sink_gone_dpys = 0x800;
     a.fw_wake_pending_dpys = 0x1000;
     kms_dp_retain_pending_cleanups(&a, 0);
     assert(c.fw_dpys == 0x800 && c.fw_released_dpys == 0x800 && c.fw_wake_pending_dpys == 0x1000);
+    assert(c.fw_sink_gone_dpys == 0x800);
     assert(c.dsc_teardown_gen == 0 && c.heads[0].hw_pending_cleanup_dpy_mask == 0);
     memset(&b, 0, sizeof(b));
     b.gpu_id = 0x30;
