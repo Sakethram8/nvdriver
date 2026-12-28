@@ -4549,7 +4549,7 @@ static bool ca_multi, ca_rgb8;
 {drain_fn}
 {rollback_fn}
 {quiesce_enable_fn}
-static int kms_release_firmware_heads(struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
+static int kms_release_firmware_heads(struct nv_rs_kms_device *d, uint32_t dpy) {{ (void)d; (void)dpy; return 0; }}
 {extract_function(source, "static bool ca_dp_route_matches(")}
 {extract_function(source, "static u32 ca_possible_heads(")}
 {extract_function(source, "static int ca_check_route(")}
@@ -6955,7 +6955,7 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; }}
 static int kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return 0; }}
 static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy) {{ (void)d; (void)h; (void)dpy; return 0; }}
-static int kms_release_firmware_heads(struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
+static int kms_release_firmware_heads(struct nv_rs_kms_device *d, uint32_t dpy) {{ (void)d; (void)dpy; return 0; }}
 
 #define BIT(n) (1U << (n))
 #define msleep(ms) ((void)(ms))

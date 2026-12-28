@@ -2139,6 +2139,8 @@ Existing entries keep their original numbers.
   The firmware takeover (`fw_takeover=1`, default, before CA7D) also sends it: after a VBIOS/GOP-lit boot
   GSP-RM refuses every `DP_CTRL` on the firmware's link in automatic mode (status 0xffff,
   `err=0x80000000`), observed on GA104 (C67D) with GSP-RM 580.196.07, power-down included.
+  An UHBR-capable device is the exception: manual mode turns UHBR selection off for the whole GPU and
+  nvdriver has no manual UHBR training, so such a device keeps automatic DP and the firmware's link.
 - **Why:** the control latches manual DP for the whole GPU and disables RM's automatic UHBR/watermark path.
   Shipping it on by default would change every SST mode, not only the 4K120 failure under investigation.
 - **Stock's likely reason:** DPLib owns link training from the moment the link object exists.
@@ -2149,6 +2151,26 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_connectors`, `dp_manual_at_init`,
   `kms_release_firmware_heads`).
 - **Status:** open; narrowed for firmware-lit DP links.
+
+### SD-3587: the first modeset releases only the firmware's heads
+- **Stock:** on the first modeset after the Core channel is allocated (`coreInitMethodsPending`),
+  `nvShutDownApiHeads` (`nvkms-modeset.c`, open-gpu-kernel-modules 580.196.07) shuts down every head, not only
+  the ones `GetVbiosHeadAssignmentOneDisp` (`nvkms-rm.c`) reported. A failed `SYSTEM_GET_ACTIVE` for a head is
+  only asserted there; that head is shut down with the rest.
+- **nvdriver:** `kms_release_firmware_heads` detaches only the SORs and windows that the firmware's heads own,
+  and clears only those heads' `DISPLAY_ID0`. A head whose query failed at capture is asked again on the first
+  enabling commit. If RM still does not answer, the head counts as the firmware's when the Core shows it owning
+  a SOR; its display is then unknown, so its DP link is not handed over.
+- **Why:** the other heads have no software state yet, and nvdriver has no `InheritPreviousModesetState` path
+  to shut them down through a full modeset.
+- **Stock's likely reason:** its own `XXX TODO` in `nvShutDownApiHeads`: heads lit at boot have no mode timings
+  in NVKMS, so shutting down only some of them programs invalid modes on the others.
+- **Suspect it when:** after a firmware-lit boot a head that was not released still scans out, or window
+  updates wait on a Core update that never comes; dmesg has `firmware head query failed` or
+  `releasing it by its SOR ownership`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_capture_firmware_heads`,
+  `kms_retry_firmware_head_queries`, `kms_release_firmware_heads`).
+- **Status:** open.
 
 ### SD-20: DP_NOTIFY_LT does not bracket training
 - **Stock:** 620 `EvoMainLink::train` (`dp_evoadapter.cpp` ~1446 and ~1676) sends

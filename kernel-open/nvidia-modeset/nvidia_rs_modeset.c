@@ -1053,8 +1053,11 @@ struct nv_rs_kms_device {
 	u32 ca_boot_dpy, ca_boot_head, ca_boot_sor;
 	/* fw_takeover: heads and displays the firmware left lit (SYSTEM_GET_ACTIVE,
 	 * CLIENT_DISABLE) until the first enabling commit releases them; then the
-	 * released displays, whose SOR no head owns until our modeset attaches one. */
+	 * released displays, whose SOR no head owns until our modeset attaches one.
+	 * Heads whose query failed are asked again before the first release; sinks
+	 * whose wake the handover could not complete stay pending until one succeeds. */
 	u32 fw_heads, fw_dpys, fw_released_dpys;
+	u32 fw_query_failed_heads, fw_wake_pending_dpys;
 	u32 dsc_teardown_sink_mask;      /* displayId bits needing DPCD 0x00160 = 0 */
 	u32 dsc_teardown_fec_mask;       /* displayId bits needing DP_CONFIGURE_FEC(false) */
 	u32 dsc_teardown_fec_ready_mask; /* displayId bits needing DPCD 0x00120 = 0 */
@@ -7643,14 +7646,29 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 
 /* Stock GetVbiosHeadAssignmentOneDisp (nvkms-rm.c): one SYSTEM_GET_ACTIVE per head
  * with FLAGS_CLIENT_DISABLE reports what the VBIOS/GOP drives. displayId sits at +12
- * in the R580 and R620 layouts. Runs once, right after the Core channel exists. */
-static void kms_capture_firmware_heads(struct nv_rs_kms_device *dev, u32 heads)
+ * in the R580 and R620 layouts. False if RM did not answer. */
+static bool kms_query_firmware_head(struct nv_rs_kms_device *dev, u32 head, u32 *dpy)
 {
 	u8 p[NV0073_SYSTEM_GET_ACTIVE_SIZE_620];
+
+	memset(p, 0, sizeof(p));
+	memcpy(p + 4, &head, sizeof(head)); /* +8 flags: CLIENT_DISABLE (0) */
+	if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			   NV0073_CMD_SYSTEM_GET_ACTIVE, p,
+			   kms_system_get_active_param_size(dev)) != 0)
+		return false;
+	memcpy(dpy, p + 12, sizeof(*dpy));
+	return true;
+}
+
+/* Runs once, right after the Core channel exists. */
+static void kms_capture_firmware_heads(struct nv_rs_kms_device *dev, u32 heads)
+{
 	u32 h;
 
 	dev->fw_heads = 0;
 	dev->fw_dpys = 0;
+	dev->fw_query_failed_heads = 0;
 	/* NvDisplay (C37D..C97D) method offsets only; CA7D has ca_sst. */
 	if (!fw_takeover || dev->ca_boot_dpy || dev->caps.core_channel_class < 0xc37dU ||
 	    dev->caps.core_channel_class >= 0xca7dU || !dev->hw_channels_ready || !dev->h_client)
@@ -7658,13 +7676,10 @@ static void kms_capture_firmware_heads(struct nv_rs_kms_device *dev, u32 heads)
 	for (h = 0; h < heads && h < NV_RS_KMS_MAX_HEADS; h++) {
 		u32 dpy = 0;
 
-		memset(p, 0, sizeof(p));
-		memcpy(p + 4, &h, sizeof(h)); /* +8 flags: CLIENT_DISABLE (0) */
-		if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-				   NV0073_CMD_SYSTEM_GET_ACTIVE, p,
-				   kms_system_get_active_param_size(dev)) != 0)
+		if (!kms_query_firmware_head(dev, h, &dpy)) {
+			dev->fw_query_failed_heads |= BIT(h);
 			continue;
-		memcpy(&dpy, p + 12, sizeof(dpy));
+		}
 		if (dpy) {
 			dev->fw_heads |= BIT(h);
 			dev->fw_dpys |= dpy;
@@ -7673,26 +7688,92 @@ static void kms_capture_firmware_heads(struct nv_rs_kms_device *dev, u32 heads)
 	if (dev->fw_heads)
 		pr_info("nvidia_rs_modeset: firmware drives heads 0x%x (displays 0x%x)\n",
 			dev->fw_heads, dev->fw_dpys);
+	if (dev->fw_query_failed_heads)
+		pr_warn("nvidia_rs_modeset: firmware head query failed for heads 0x%x; retrying at the first modeset\n",
+			dev->fw_query_failed_heads);
+}
+
+/* Before the first release, ask again for each head whose capture query failed. If RM
+ * still does not answer, go by the Core: a head that owns a SOR is the firmware's.
+ * Stock skips such a head, but then shuts every head down on the first modeset
+ * (nvShutDownApiHeads while coreInitMethodsPending): stock divergence SD-3587. */
+static void kms_retry_firmware_head_queries(struct nv_rs_kms_device *dev,
+					    const void __iomem *core, u32 max_sors)
+{
+	u32 failed = dev->fw_query_failed_heads, h;
+
+	dev->fw_query_failed_heads = 0;
+	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
+		u32 dpy = 0;
+
+		if (!(failed & BIT(h)))
+			continue;
+		if (kms_query_firmware_head(dev, h, &dpy)) {
+			if (dpy) {
+				dev->fw_heads |= BIT(h);
+				dev->fw_dpys |= dpy;
+			}
+		} else if (kms_fw_owned_sors(core, BIT(h), max_sors)) {
+			dev->fw_heads |= BIT(h);
+			pr_warn("nvidia_rs_modeset: head %u query failed again; releasing it by its SOR ownership\n",
+				h);
+		}
+	}
+}
+
+/* Wake the sinks the DP handover left in D3. A refused wake stays pending for the next
+ * enabling commit; only a commit of that display fails meanwhile (-EIO). */
+static int kms_wake_firmware_sinks(struct nv_rs_kms_device *dev, u32 commit_dpy)
+{
+	u32 pending = dev->fw_wake_pending_dpys, i;
+
+	for (i = 0; i < 32U && pending; i++) {
+		u32 dpy = BIT(i);
+		bool woke;
+
+		if (!(pending & dpy))
+			continue;
+		pending &= ~dpy;
+		mutex_lock(kms_dp_aux_mutex(dev, dpy));
+		woke = kms_dp_sink_wake(dev, dpy);
+		mutex_unlock(kms_dp_aux_mutex(dev, dpy));
+		if (woke)
+			dev->fw_wake_pending_dpys &= ~dpy;
+	}
+	if (dev->fw_wake_pending_dpys & commit_dpy) {
+		pr_warn_ratelimited("nvidia_rs_modeset: display 0x%x refused its wake after the firmware takeover\n",
+				    commit_dpy);
+		return -EIO;
+	}
+	return 0;
 }
 
 /* First enabling commit after a firmware-lit boot. Stock shuts every head down
- * while coreInitMethodsPending (nvShutDownApiHeads), and DPLib then powers the link
+ * while coreInitMethodsPending (nvShutDownApiHeads); this releases only the firmware's
+ * heads (stock divergence SD-3587). DPLib then powers the link
  * down (notifyDetachEnd -> powerdownLink). Without SET_MANUAL_DISPLAYPORT, which stock
  * sends from the EvoMainLink ctor, GSP-RM refuses every DP_CTRL on the firmware's link
  * (stock divergence SD-19). The GOP also leaves the Core<->window interlocks set, so
- * later window updates would wait on a Core update that never comes. Returns 0, or
- * kms_core_update_latched()'s -EBUSY / -ETIMEDOUT with the heads kept for the next commit. */
-static int kms_release_firmware_heads(struct nv_rs_kms_device *dev)
+ * later window updates would wait on a Core update that never comes. Returns 0,
+ * kms_core_update_latched()'s -EBUSY / -ETIMEDOUT with the heads kept for the next commit,
+ * or -EIO while `commit_dpy` refuses its wake (kms_wake_firmware_sinks()). */
+static int kms_release_firmware_heads(struct nv_rs_kms_device *dev, u32 commit_dpy)
 {
 	void __iomem *core = dev->disp_bar0;
-	u32 heads = dev->fw_heads, sors, wins, i;
+	u32 max_sors = dev->caps.max_sors ? dev->caps.max_sors : 4U;
+	u32 heads, dp_dpys, sors, wins, i;
 	int rc;
 
-	if (!heads)
-		return 0;
+	if (!dev->fw_heads && !dev->fw_query_failed_heads)
+		return kms_wake_firmware_sinks(dev, commit_dpy);
 	if (!dev->hw_channels_ready || !core || !dev->core_pb.cpu_va)
 		return -EBUSY;
-	sors = kms_fw_owned_sors(core, heads, dev->caps.max_sors ? dev->caps.max_sors : 4U);
+	if (dev->fw_query_failed_heads)
+		kms_retry_firmware_head_queries(dev, core, max_sors);
+	heads = dev->fw_heads;
+	if (!heads)
+		return kms_wake_firmware_sinks(dev, commit_dpy);
+	sors = kms_fw_owned_sors(core, heads, max_sors);
 	wins = kms_fw_owned_windows(core, heads, dev->caps.max_windows ?
 				    dev->caps.max_windows : 2U * NV_RS_KMS_MAX_HEADS);
 	if (!nvdisp_pb_make_room(core, &dev->core_pb, &dev->core_put,
@@ -7724,27 +7805,39 @@ static int kms_release_firmware_heads(struct nv_rs_kms_device *dev)
 		heads, sors, wins);
 	dev->fw_heads = 0;
 
-	if ((dev->fw_dpys & dev->dp_dpy_mask) && !kms_enable_dp_manual_mode_gsp(dev))
+	/* Manual mode turns UHBR selection off device-wide (ca_can_switch_sst() has the
+	 * same guard), so an UHBR-capable device keeps automatic DP and the firmware's link. */
+	dp_dpys = dev->fw_dpys & dev->dp_dpy_mask;
+	if (dp_dpys && dev->dp_uhbr_capable) {
+		pr_warn("nvidia_rs_modeset: UHBR-capable device keeps automatic DP; firmware links 0x%x not handed over\n",
+			dp_dpys);
+		dp_dpys = 0;
+	}
+	if (dp_dpys && !kms_enable_dp_manual_mode_gsp(dev))
 		pr_warn("nvidia_rs_modeset: firmware DP takeover without manual DP mode\n");
 	for (i = 0; i < 32U; i++) {
 		u32 dpy = BIT(i), data = 0, err = 0, st;
 		u8 d3 = 2;
 
-		if (!(dev->fw_dpys & dev->dp_dpy_mask & dpy))
+		if (!(dp_dpys & dpy))
 			continue;
 		/* powerdownLink: sink to D3 (DPCD 0x600), then EvoMainLink::train(powerOff):
 		 * 0 lanes at RBR, sink target, SET_LANE_COUNT | SET_LINK_BW |
-		 * SET_ENHANCED_FRAMING. The sink is woken again before our training. */
+		 * SET_ENHANCED_FRAMING. The sink is woken again before our training. The AUX
+		 * lock spans D3 to D0, so a hotplug refresh never reads a sleeping sink. */
+		mutex_lock(kms_dp_aux_mutex(dev, dpy));
 		(void)kms_dp_aux_transfer_gsp(dev, dpy, 0x600, &d3, 1, true);
 		st = kms_dp_ctrl_gsp(dev, dpy, 0x83U, 0x06U << 8, &data, &err, NULL);
 		if (st != 0U || err != 0U)
 			pr_warn("nvidia_rs_modeset: firmware link 0x%x power-down st=0x%x err=0x%x\n",
 				dpy, st, err);
-		(void)kms_dp_sink_wake(dev, dpy);
+		if (!kms_dp_sink_wake(dev, dpy))
+			dev->fw_wake_pending_dpys |= dpy;
+		mutex_unlock(kms_dp_aux_mutex(dev, dpy));
 	}
 	dev->fw_released_dpys |= dev->fw_dpys;
 	dev->fw_dpys = 0;
-	return 0;
+	return kms_wake_firmware_sinks(dev, commit_dpy);
 }
 
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
@@ -8656,7 +8749,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (secondary_tile < 0)
 				return secondary_tile;
 		}
-		quiesce_rc = kms_release_firmware_heads(dev);
+		quiesce_rc = kms_release_firmware_heads(dev, commit->dpy_id);
 		if (quiesce_rc)
 			return quiesce_rc;
 		quiesce_rc = kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id);
