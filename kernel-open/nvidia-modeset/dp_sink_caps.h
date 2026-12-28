@@ -77,6 +77,18 @@ static inline uint32_t kms_dp_exact_lanes(uint8_t raw)
 	return 1U;
 }
 
+/* Stock notifyHPD(true) reads the caps up to 3 more times while dpcdOffline. */
+#define KMS_DP_CAPS_RETRIES 3U
+
+/* An acknowledged receiver-capability block with DPCD revision 0 comes from no
+ * receiver (stock asserts on revisionMajor 0 in setOuiSource; Linux
+ * drm_dp_read_dpcd_caps refuses it). Such a read counts as failed.
+ * stock divergence SD-22: stock keeps the block (parseAndReadCaps). */
+static inline bool kms_dp_caps_block_valid(const uint8_t *block)
+{
+	return block[0] != 0U;
+}
+
 /* DPCD F0002h. Stock mapPhyRepeaterVal covers 0x80..0x04 (1..6); else 0. */
 static inline uint32_t kms_dp_map_phy_repeater(uint8_t raw)
 {

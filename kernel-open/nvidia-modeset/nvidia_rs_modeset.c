@@ -7823,15 +7823,16 @@ static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
 /* Probe and hotplug. Reads 0x000e, then the 16-byte block at 0x2200 when bit 7
  * is set and at 0x0000 otherwise (parseAndReadCaps). Diagnostic rate/lane bytes
  * come from that same block; the unused side is not read on this path.
- * A failure of either read installs populateFakeDpcd's HBR3 x4 and does not keep a
- * previous sink. DSC, FEC, UHBR and LTTPR land in the same slot, so atomic_check
- * and training do not read capabilities again; a failed read of one of those keeps
- * the slot live. A failed LTTPR read leaves the DPCD count at 0. A
- * failed DFP_GET_INFO leaves the RM count unknown, so training will not set
- * TRAIN_PHY_REPEATER. A store whose generation is older than the latest
- * connection observation is dropped.
- * stock divergence SD-22: one attempt. Stock notifyHPD(true) retries while
- * dpcdOffline, and notifyHPD(false) reads REV before faking. */
+ * A failure of either read, or a block kms_dp_caps_block_valid() refuses, is read
+ * again up to KMS_DP_CAPS_RETRIES times (notifyHPD's faultyRetries), then installs
+ * populateFakeDpcd's HBR3 x4 and does not keep a previous sink. DSC, FEC, UHBR and
+ * LTTPR land in the same slot, so atomic_check and training do not read
+ * capabilities again; a failed read of one of those keeps the slot live. A
+ * failed LTTPR read leaves the DPCD count at 0. A failed DFP_GET_INFO leaves the
+ * RM count unknown, so training will not set TRAIN_PHY_REPEATER. A store whose
+ * generation is older than the latest connection observation is dropped.
+ * stock divergence SD-22: a revision-0 block counts as a failed read, and
+ * notifyHPD(false) reads REV before faking. */
 static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 					    bool connected, u32 gen)
 {
@@ -7839,7 +7840,8 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 	u8 aux_rd = 0U, block[16];
 	u8 lttpr[3];
 	bool base_ok = false, ext_ok = false, block_ok = false, ext_block = false;
-	u32 bw, lanes;
+	bool aux_ok = false, block_valid = false;
+	u32 bw, lanes, attempt;
 
 	kms_dp_sink_make_fake(&slot);
 	if (!dev || !dev->h_client || dpy_id == 0U || !connected) {
@@ -7847,19 +7849,26 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 		return;
 	}
 
-	if (!kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_TRAINING_AUX_RD_INTERVAL,
-				     &aux_rd, 1U, false)) {
+	for (attempt = 0U; attempt <= KMS_DP_CAPS_RETRIES && !block_valid; attempt++) {
+		block_ok = false;
+		aux_ok = kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_TRAINING_AUX_RD_INTERVAL,
+						 &aux_rd, 1U, false);
+		if (!aux_ok)
+			continue;
+		ext_block = kms_dp_ext_block_present(aux_rd);
+		memset(block, 0, sizeof(block));
+		block_ok = kms_dp_aux_transfer_gsp(dev, dpy_id,
+						   ext_block ? NV_DPCD14_EXTENDED_REV : NV_DPCD_REV,
+						   block, sizeof(block), false);
+		block_valid = block_ok && kms_dp_caps_block_valid(block);
+	}
+	if (!aux_ok) {
 		kms_dp_log_caps(dpy_id, 0U, false, 0U, 0U, false, 0U, 0U, false,
 				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
 		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
 	}
 	slot.aux_rd = aux_rd;
-	ext_block = kms_dp_ext_block_present(aux_rd);
-	memset(block, 0, sizeof(block));
-	block_ok = kms_dp_aux_transfer_gsp(dev, dpy_id,
-					   ext_block ? NV_DPCD14_EXTENDED_REV : NV_DPCD_REV,
-					   block, sizeof(block), false);
 	if (block_ok && ext_block) {
 		slot.ext_bw = block[1];
 		slot.ext_lanes = block[2];
@@ -7872,7 +7881,7 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 		base_ok = true;
 	}
 	slot.ext_block = ext_block ? 1U : 0U;
-	if (!block_ok) {
+	if (!block_valid) {
 		kms_dp_log_caps(dpy_id, aux_rd, ext_block, slot.base_bw, slot.base_lanes,
 				base_ok, slot.ext_bw, slot.ext_lanes, ext_ok,
 				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);

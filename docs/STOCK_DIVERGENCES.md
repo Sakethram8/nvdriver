@@ -2477,22 +2477,29 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_ctrl_train`, `kms_dp_ornament_cmd`).
 - **Status:** open.
 
-### SD-22: a failed sink-cap read installs fake DPCD immediately
+### SD-22: probe reads sink caps, and a revision-0 block counts as failed
 - **Stock:** `DPCDHALImpl::notifyHPD(true)` (`dp_configcaps.cpp:1150-1169`, 620.73.04) calls
   `parseAndReadCaps` and, while `dpcdOffline`, tries again up to 3 times. `notifyHPD(false)` reads `NV_DPCD_REV`
   (16 AUX retries) and calls `populateFakeDpcd` only when that read fails.
-- **nvdriver:** probe and hotplug try the cap read once. A failed read of DPCD `0x000e` or of the 16-byte receiver
-  capability block stores fake DPCD (revision 1.1, HBR3 x4, the `populateFakeDpcd` ceiling) and drops the previous
-  slot. A failed DSC, FEC, UHBR or LTTPR read keeps the real rate and lanes; without the DSC and FEC bytes the sink
+- **nvdriver:** probe and hotplug both read the caps, each time trying up to 3 more times while the read of DPCD
+  `0x000e` or of the 16-byte receiver capability block fails. An acknowledged block whose revision byte is 0
+  counts as a failed read; stock keeps such a block (`parseAndReadCaps` takes the bytes as read). A block with a
+  revision keeps stock's parse, lane count 0 included. After the last attempt a failure stores fake DPCD (revision
+  1.1, HBR3 x4, the `populateFakeDpcd` ceiling) and drops the previous slot. A failed DSC, FEC, UHBR or LTTPR read keeps the real rate and lanes; without the DSC and FEC bytes the sink
   counts as having no DSC. A disconnected DP display is stored as fake without an AUX read. Validation and training
   use these stored capabilities and do not read them again. Other AUX traffic remains: DPCD `0x600` (sink power)
   in the switch away from the firmware's SST mode, and the DSC and FEC enables.
 - **Why:** the live failure is an AUX read that already succeeded at probe and then returns 0x25 during
-  atomic_check. Re-reading there is what admitted the GPU maximum. A second or third read on the hotplug path
-  can be added if the single attempt proves too eager.
+  atomic_check. Re-reading there is what admitted the GPU maximum. Stock reads the caps only on a long HPD pulse;
+  nvdriver also reads them on every connector probe, so a transient answer reaches it far more often. On an RTX 3070
+  with a BenQ EX2780Q, a probe in 2 of 56 Sway starts got an acknowledged block of zeros (`ext 0x00/0x00 -> bw 0x0a
+  lanes 0 live`); every mode then failed validation, Sway listed no modes and could not allocate a buffer. Once, the
+  next probe read `0x14/0xc4` again. No DisplayPort receiver has DPCD revision 0; stock's own `setOuiSource` asserts
+  on it, and the Linux DP helpers (`drm_dp_read_dpcd_caps`) refuse it.
 - **Stock's likely reason:** some eDP and LG panels answer AUX only after HPD has settled.
 - **Suspect it when:** a sink that stock trains at its real rate is trained at the fake HBR3 ceiling (or
-  rejected) after one AUX failure at probe or hotplug. The caps line ends in `fake`. If a mode that
+  rejected) after four AUX failures at probe or hotplug, or a sink that really reports revision 0 is driven at
+  the fake ceiling. The caps line ends in `fake`; after a revision-0 block it still shows the bytes read. If a mode that
   needs DSC is rejected and the caps line says `live`, the DSC or FEC read may have failed.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_gsp`).
 - **Status:** open.
