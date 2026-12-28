@@ -92,6 +92,7 @@ struct nv_rs_kms_device {
     } caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
+    u32 fw_wake_pending_dpys;
     struct mutex conn_probe_lock, commit_lock, dp_aux_lock[32];
     struct nv_rs_modeset_dma_buf core_pb;
     u32 core_put;
@@ -2106,6 +2107,7 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
+    u32 fw_heads, fw_dpys, fw_released_dpys, fw_query_failed_heads, fw_wake_pending_dpys;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
@@ -2365,6 +2367,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static bool kms_set_sor_flush_mode_gsp("),
             extract_function(source, "static bool kms_train_dp2x_uhbr_gsp("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
+            extract_function(source, "static bool kms_dp_caps_uhbr("),
             extract_function(source, "static void kms_dp_log_connect_state("),
             extract_function(source, "static void kms_dp_log_caps("),
             extract_function(source, "static int kms_dp_sink_index("),
@@ -2394,6 +2397,9 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_ctrl_train("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
+            "#ifndef READ_ONCE\n#define READ_ONCE(x) (x)\n#endif\n"
+            "#ifndef usleep_range\n#define usleep_range(a, b) ((void)(a), (void)(b))\n#endif",
+            extract_function(source, "static int kms_dp_sink_wake("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
             extract_function(source, "static bool kms_train_dp_link_locked("),
             extract_function(source, "static bool kms_train_dp_link_gsp("),
@@ -2898,6 +2904,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
+    u32 fw_heads, fw_dpys, fw_released_dpys, fw_query_failed_heads, fw_wake_pending_dpys;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_retained_session *session_retention;
     int hotplug_irq_slot, hotplug_work;
@@ -3632,6 +3639,7 @@ struct nv_rs_kms_device {{
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
+    u32 fw_heads, fw_dpys, fw_released_dpys, fw_query_failed_heads, fw_wake_pending_dpys;
     u32 dp_dpy_mask;
     u64 dsc_teardown_gen;
     mutex_t conn_probe_lock;
@@ -4078,7 +4086,7 @@ int main(void) {{
 
         /* Direct delivery into an already-live device (e.g. retirement completing while live)! */
         mutex_lock(&nv_rs_kms_lock);
-        kms_dp_retain_masks_locked(0x30U, 0x0800U, 0x0800U, 0x0800U);
+        kms_dp_retain_masks_locked(0x30U, 0x0800U, 0x0800U, 0x0800U, 0U, 0U);
         mutex_unlock(&nv_rs_kms_lock);
         assert(live30->dsc_teardown_sink_mask == 0x0800U);
         assert(live30->heads[0].hw_pending_cleanup_dpy_mask == 0x0800U);
@@ -5091,9 +5099,13 @@ int main(void) {{
             extract_function(source, "static bool kms_dp_aux_transfer_gsp("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
+            "#ifndef READ_ONCE\n#define READ_ONCE(x) (x)\n#endif\n"
+            "#ifndef usleep_range\n#define usleep_range(a, b) ((void)(a), (void)(b))\n#endif",
+            extract_function(source, "static int kms_dp_sink_wake("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
             extract_function(source, "static bool kms_dp2x_uhbr_has_rate("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
+            extract_function(source, "static bool kms_dp_caps_uhbr("),
             extract_function(source, "static u64 kms_dp14_uncomp_cap_mbps("),
             extract_function(source, "static u64 kms_dp14_uncomp_cap_bps_margin("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
@@ -5147,6 +5159,7 @@ struct nv_rs_kms_device {{
     struct {{ u32 core_channel_class, max_sors; }} caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
+    u32 fw_wake_pending_dpys;
     struct mutex conn_probe_lock, dp_aux_lock[32];
 }};
 
